@@ -1,0 +1,291 @@
+import argparse
+from daffodillib.Board import controller
+from daffodillib.SNN import SNN
+import numpy as np
+import daffodillib.parameters as prm
+import pickle
+import sys
+
+def manual_break():
+    txt = input("DO YOU WANT TO CONTINUE (Y/N)?")
+    if txt == "N" or txt == "n":
+        sys.exit()
+
+def connection_from_file(snn, preSynGroup, postSynGroup, scalingFactor, w, filePath, tau=5, currentCutoff=400, skipInit=False):
+    """Create connections from file
+
+    Args:
+        snn (SNN): SNN object to add connections to
+        preSynGroup (Group): pre synaptic group
+        postSynGroup (Group): post synaptic group
+        scalingFactor (float): scaling factor for all connections
+        w (float): weight (device target conductance) for each device
+        filePath (str): location of data file
+        currentCutoff (float): max current for a device (same for all conns)
+        skipInit (bool): skip device initialization
+    """
+    with open(filePath) as f:
+        lines = [
+            line.strip() for line in f
+            if line.strip() and not line.startswith("#")
+        ]
+
+    conns = []
+    for i in range(0, len(lines), 3):
+        kern, xoffset, yoffset = map(int, lines[i].split(","))
+        preSynIds  = list(map(int, lines[i+1].split(",")))
+        postSynIds = list(map(int, lines[i+2].split(",")))
+
+        preSynMap = [(preSynGroup,i) for i in preSynIds]
+        postSynMap = [(postSynGroup,i) for i in postSynIds]
+
+        weights=np.ones((len(preSynMap),len(postSynMap)))*w
+
+        tmpConn = snn.addMultiGroupConn(preSynMap,postSynMap,weights,tau=tau,xoffset=xoffset,yoffset=yoffset,
+            kern=kern,currentCutoff=currentCutoff,skipInit=skipInit,scalingFactor=scalingFactor)
+        conns.append(tmpConn)
+    
+    return conns
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--datadir", default="./data", help="Directory for output data")
+    parser.add_argument(
+        "--skip_break",
+        default=False,
+        action="store_true",
+        help="Skip manual breakpoints/user confirmations",
+    )
+    parser.add_argument(
+        "--skip_init",
+        default=False,
+        action="store_true",
+        help="Skip hardware conductance set/reset",
+    )
+    parser.add_argument(
+        "--runtime",
+        default=5000,
+        type=int,
+        help="Simulated runtime length (ms)"
+    )
+    parser.add_argument(
+        "--inputdir",
+        default='./data/connection',
+        type=str,
+        help='Input data for connection allocations'
+    )
+    args = parser.parse_args()
+
+    if not args.skip_break:
+        manual_break()
+
+    # setup board
+    vgate = 5
+    vread = 0.1
+    vref = 1.7 + vread
+    vset = 1.0
+    vreset = 1.0
+    dpot_r = prm.dpot_r
+
+    board = controller.Daffodil_Sim("ReRAM", numStates=10)
+    board.sim_device.dpot_r = dpot_r
+    board.set_dac_gain_mode(4093)
+    board.set_dac_offset(0)
+    Ds = board.invert_dpot_rout(dpot_r)
+    board.set_dpot_D(Ds)
+    board.set_compliance_control(1)
+    board.setrefopamp(board.dac_invertvout(abs(vref)))
+
+    swfix_en = False
+
+    # vset = 0  # these are only used in sim device
+    # vreset = 0  #  There should be some additional handler
+    #  so we don't have to pass these when a
+    #  phys device is being used
+
+    snn = SNN(board, vread, vset, vreset, vref, vgate, isCOBA=True)
+
+    # Now we define the network
+    # CA3 Pyramidal
+    kPyr = 0.792
+    aPyr = 0.008383503
+    bPyr = -42.552
+    dPyr = 588.0
+    CmPyr = 366.0
+    vrPyr = -63.204
+    vtPyr = -33.604
+    vminPyr = -38.868
+    vpeakPyr = 35.861
+    NPyr=10
+    # kPyr=2.5
+    # aPyr= 0.019
+    # bPyr= 23.05
+    # dPyr= 61
+    # CmPyr= 87
+    # vrPyr= -60.52
+    # vtPyr= -40.38
+    # vpeakPyr= 37.06
+    # vminPyr= -53.63
+    gPyr= snn.addGroup(aPyr, bPyr, dPyr, kPyr, CmPyr, vtPyr, vrPyr, vpeakPyr, vminPyr, True, NPyr, delayMax=2)
+
+    # CA3 MFA ORDEN
+    NMFA = 3
+    k=1.38
+    a=0.008
+    b=12.933
+    d=0.0
+    Cm=209.0
+    vr=-57.076
+    vt=-39.102
+    vmin=-40.681
+    vpeak=16.313
+    gMFA = snn.addGroup(a, b, d, k, Cm, vt, vr, vpeak, vmin, False, NMFA)
+
+    # DEFINE CONNECTIONS
+    # ------------------
+    allConns = []
+    tau = 5
+    currentCutoff = 130
+    basicW = 10 # weights will be 100uA
+    measureError = 1.0  # note that from some large measurement
+                        #  across devices, these scripts tend to read
+                        #  currents at ~70% of what they were set to
+                        #  this may have to do with the dpot resistance
+                        #  but I'm not totally sure. While trying to deterimine
+                        #  the underlying problem, we can just add a
+                        #  measure error factor to compensate  
+
+
+    # using the ReRAM device with a weight of 10 generates current reads of 4.54215116e-06
+    #  various equations (see `processConnectionMatrix`) convert this current to a scaled value of 0.183795948
+    # thus the scaling factor will use this as our baseline for the weight of 10, and then we can scale up to 
+    #  get the desired conductance increase for each connection type
+    # so to get the 100uA we want for the basic weight, we need to scale up by 100uA / 4.54215116e-06 = 22027.5
+    # simWeightCurrent = 0.00000454215116
+    lowCurrent = 4.54215116e-06
+    weightCurrent = 7.57025194e-06
+    simWeightCurrent = weightCurrent - lowCurrent
+
+    # here we don't separate between g and weight
+    #  so we will just multiply g by the weight now since STDP is not enabled
+    gPyrPyr = 1.5 * 1.25
+    gPyrMFA = 2.0 * 1.25
+    gMFAPyr = 1.8 * 1.45
+    gMFAMFA = 1.9 * 0.75
+
+    # debug testing to reduce number of variables when trying to determine source of error in scaling
+    # gPyrPyr = 1.0
+    # gPyrBas = 1.0
+    # gPyrMFA = 1.0
+    # gBasPyr = 1.0
+    # gBasBas = 1.0
+    # gBasMFA = 1.0
+    # gMFAPyr = 1.0
+    # gMFABas = 1.0
+    # gMFAMFA = 1.0
+
+    # check the `processConnectionMatrixHardware` for the
+    #  conversion of hardware current to the impulse
+    #  note that later in `updateConn` this value from
+    #  the processConnection is the increase in conductance
+    #  we want the g increase = g, so 
+    #  scalingFactor * (current-30) = g
+    #  scalingFactor = g / (current-30)
+    try:
+        filePath = f"{args.inputdir}/Pyramidal_Pyramidal_mapping.csv"
+        pyrPyrBonus = 1.0
+        scalingFactor = gPyrPyr / (simWeightCurrent) / measureError * pyrPyrBonus
+        tmpConns = connection_from_file(snn, gPyr, gPyr, scalingFactor=scalingFactor, w=basicW, filePath=filePath, tau=5, currentCutoff=400, skipInit=args.skip_init)
+        allConns.extend(tmpConns)
+    except Exception as e:
+        print(f"ERROR LOADING PYR->PYR:{e}")
+
+    try:
+        filePath = f"{args.inputdir}/Pyramidal_MFA_ORDEN_mapping.csv"
+        pyrMFABonus = 1.0
+        scalingFactor = gPyrMFA / (simWeightCurrent) / measureError * pyrMFABonus
+        tmpConns = connection_from_file(snn, gPyr, gMFA, scalingFactor=scalingFactor, w=basicW, filePath=filePath, tau=5, currentCutoff=400, skipInit=args.skip_init)
+        allConns.extend(tmpConns)
+    except Exception as e:
+        print(f"ERROR LOADING PYR->MFA:{e}")
+    
+    try:
+        filePath = f"{args.inputdir}/MFA_ORDEN_Pyramidal_mapping.csv"
+        mfaPyrBonus = 1.0
+        scalingFactor = gMFAPyr / (simWeightCurrent) / measureError * mfaPyrBonus
+        tmpConns = connection_from_file(snn, gMFA, gPyr, scalingFactor=scalingFactor, w=basicW, filePath=filePath, tau=6, currentCutoff=400, skipInit=args.skip_init)
+        allConns.extend(tmpConns)
+    except Exception as e:
+        print(f"ERROR LOADING MFA->PYR:{e}")
+
+    # inhibitory connections are all handled by a single connection matrix (for efficiency)
+    try:
+        MFAMFAW = np.load(f'{args.inputdir}/MFA_ORDEN_MFA_ORDEN_matrix.npy') * basicW
+        MFAMFABonus = 1.0
+        scalingFactor = gMFAMFA / (simWeightCurrent) / measureError * MFAMFABonus
+        tmpConn = snn.addConn(gMFA,gMFA,MFAMFAW,tau=6,xoffset=7,yoffset=7,kern=31,currentCutoff=currentCutoff,skipInit=args.skip_init,scalingFactor=scalingFactor)
+        allConns.append(tmpConn)
+    except Exception as e:
+        print(f"ERROR LOADING MFA->MFA:{e}")
+
+    # START SIMULATION
+    with open(f'{args.datadir}/networkParams.pkl', 'wb') as f:
+        pickle.dump(snn.getParams(), f)
+
+    print("READY TO START SIMULATION")
+    if not args.skip_break:
+        manual_break()
+
+    check_steps = args.runtime
+    for i in range(args.runtime):
+        # because COBA mode rewrites the current at every
+        #  time step, we need to set the input current at every timestep
+        
+        if i < 10:
+            # the first 10 steps need to be at rest, letting the simulation determine
+            #  resting VMM values
+            snn.updateSNN()
+            print(f"time {i} {gPyr.V[0]:0.2f}\t{gMFA.V[0]:0.2f}")
+            continue
+
+        elif i < 20:
+            # set input current to get network started
+            inp = np.zeros(NPyr)
+            inp[0:5] = 500.0
+            inp[5:] = 140.0
+            gPyr.addCurrent(inp)
+        else:
+            gPyr.addCurrent(np.ones(NPyr)*140)
+
+        gMFA.addCurrent(np.ones(NMFA)*240)
+
+        snn.updateSNN()
+        print(f"time {i} {gPyr.V[0]:0.2f}\t{gMFA.V[0]:0.2f}")
+
+        if i % check_steps == check_steps - 1:
+            gPyr.generateVoltagePlot(filename=f"{args.datadir}/group_pyr", figsize=(10,10))
+            gMFA.generateVoltagePlot(filename=f"{args.datadir}/group_MFA", figsize=(10,10))
+            
+
+        if i % check_steps == check_steps - 1:
+            print(f'SAVING PLOTS G{len(snn.groups)} C{len(snn.conns)}')
+            groupNum = 0
+            for g in snn.groups:
+                print(f'saving data group_{groupNum}')
+                g.saveData(filename=f"{args.datadir}/group_{groupNum}")
+                # g.generateVoltagePlot(filename=f"{args.datadir}/group_{groupNum}", figsize=(10,10))
+                groupNum += 1
+
+            connNum = 0
+            for c in snn.conns:
+                print(f'saving data conn_{connNum}')
+                c.saveData(filename=f"{args.datadir}/conn_{connNum}")
+                #c.generatePostSynapticCurrentPlot(
+                #    filename=f"{args.datadir}/conn_i_{connNum}"
+                #)
+                #c.generateVMMPlot(filename=f"{args.datadir}/conn_VMM_{connNum}")
+                #c.generateGPlot(filename=f"{args.datadir}/conn_g_{connNum}")
+                connNum += 1
+
+            if not args.skip_break:
+                manual_break()

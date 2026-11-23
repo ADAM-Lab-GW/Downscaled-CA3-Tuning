@@ -1,0 +1,29 @@
+*/__pycache__/
+*.py[cod]
+# syntax: glob
+# See https://blog.jaraco.com/skeleton/#ignoring-artifacts before modifying.
+bin
+build
+dist
+docs/build
+env
+include
+lib
+distribute.egg-info
+setuptools.egg-info
+daffodillib.egg-info
+.coverage
+.eggs
+.tox
+.venv
+*.egg
+*.py[cod]
+*.swp
+*~
+.hg*
+.cache
+.pytest_cache/
+.mypy_cache/
+
+data/snn*
+data/*

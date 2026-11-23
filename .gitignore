@@ -1,0 +1,10 @@
+# output of unpack_data.py
+unpacked/
+
+# Python / Jupyter
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Large demo networks for the CARLsim .dat editor (not used in the paper)
+code/hardware-mapping/data/networkZ*.dat

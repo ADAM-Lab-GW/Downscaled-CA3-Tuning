@@ -1,0 +1,45 @@
+name: "Continuous Integration"
+
+on: 
+  push:
+    branches:
+      - public_OY
+  pull_request:
+    branches:
+      - public_OY
+  schedule:
+    - cron: '1 1 * * 0'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9","3.10","3.12"]
+    
+    steps:
+    - name: Checkout Code for PRs
+      if: github.event_name == 'pull_request'
+      uses: actions/checkout@v4
+    - name: Checkout Code for Push/Schedule
+      if: github.event_name != 'pull_request'
+      uses: actions/checkout@v4
+      with:
+        ref: public_OY
+
+    - name: Set up Python
+      uses: actions/setup-python@v2
+      with:
+        python-version: ${{ matrix.python-version }}
+    - name: Install dependencies
+      run: |
+        python3 -m pip install --upgrade pip
+        pip3 install -r requirements.txt
+    - name: Install daffodillib
+      run: |
+        pip3 install .
+    - name: Run Example
+      run: |
+        cd examples
+        python3 infer_wine.py
